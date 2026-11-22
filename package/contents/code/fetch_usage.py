@@ -82,29 +82,78 @@ def window(key, used, resets_at, model=None):
 # Claude
 
 
-def fetch_claude():
+def load_claude_oauth():
     try:
         with open(CLAUDE_CREDS) as f:
             oauth = json.load(f)["claudeAiOauth"]
-    except (OSError, ValueError, KeyError):
+        oauth["accessToken"]
+        return oauth
+    except (OSError, ValueError, KeyError, TypeError):
         raise FetchError("claude_no_login")
 
-    # The token is only read, never refreshed: Claude Code rotates the refresh
-    # token itself and a second writer could log it out.
-    if oauth.get("expiresAt", 0) / 1000 < time.time():
-        raise FetchError("claude_expired")
 
-    try:
-        data = http_json(CLAUDE_USAGE_URL, {
-            "Authorization": "Bearer " + oauth["accessToken"],
+def claude_binary():
+    found = shutil.which("claude") or os.path.join(HOME, ".local", "bin", "claude")
+    return found if found and os.path.exists(found) else None
+
+
+def refresh_claude(oauth, force=False):
+    """Ask the `claude` CLI to refresh its OAuth token without touching the file ourselves."""
+    with provider_lock("claude"):
+        current = load_claude_oauth()
+        not_expired = current.get("expiresAt", 0) / 1000 >= time.time() + 30
+        if not_expired and (not force or current["accessToken"] != oauth["accessToken"]):
+            return current
+        bin_path = claude_binary()
+        if not bin_path:
+            return None
+        try:
+            subprocess.run(
+                [bin_path, "auth", "status"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=TIMEOUT,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+        return load_claude_oauth()
+
+
+def fetch_claude():
+    oauth = load_claude_oauth()
+    if oauth.get("expiresAt", 0) / 1000 < time.time() + 30:
+        refreshed = refresh_claude(oauth)
+        if not refreshed or refreshed.get("expiresAt", 0) / 1000 < time.time():
+            raise FetchError("claude_expired")
+        oauth = refreshed
+
+    def call(tok):
+        return http_json(CLAUDE_USAGE_URL, {
+            "Authorization": "Bearer " + tok["accessToken"],
             "anthropic-beta": "oauth-2025-04-20",
             "User-Agent": "agents-usage-plasmoid",
             "Accept": "application/json",
         })
+
+    try:
+        data = call(oauth)
     except urllib.error.HTTPError as e:
-        if e.code in (401, 403):
+        if e.code not in (401, 403):
+            raise FetchError("http", str(e.code))
+        if e.code == 401:
+            refreshed = refresh_claude(oauth, force=True)
+            if refreshed and refreshed["accessToken"] != oauth["accessToken"]:
+                try:
+                    data = call(refreshed)
+                    oauth = refreshed
+                except urllib.error.HTTPError as e2:
+                    if e2.code in (401, 403):
+                        raise FetchError("claude_invalid")
+                    raise FetchError("http", str(e2.code))
+            else:
+                raise FetchError("claude_invalid")
+        else:
             raise FetchError("claude_invalid")
-        raise FetchError("http", str(e.code))
 
     windows = []
     for key in ("five_hour", "seven_day"):
@@ -196,12 +245,15 @@ def load_codex_auth():
         raise FetchError("codex_no_login")
 
 
-class codex_lock:
+class provider_lock:
     """Serialises refreshes between widget instances; the CLI does not take it."""
+
+    def __init__(self, name):
+        self.name = name
 
     def __enter__(self):
         os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
-        self.f = open(os.path.join(CACHE_DIR, "codex-refresh.lock"), "w")
+        self.f = open(os.path.join(CACHE_DIR, f"{self.name}-refresh.lock"), "w")
         fcntl.flock(self.f, fcntl.LOCK_EX)
 
     def __exit__(self, *exc):
@@ -209,7 +261,7 @@ class codex_lock:
 
 
 def fetch_codex():
-    with codex_lock():
+    with provider_lock("codex"):
         auth = load_codex_auth()
         if jwt_claims(auth["tokens"]["access_token"]).get("exp", 0) < time.time() + 30:
             auth = refresh_codex(auth)
@@ -232,7 +284,7 @@ def fetch_codex():
         # refreshing on it would rotate the login on every poll.
         if e.code != 401:
             raise FetchError("http", str(e.code))
-        with codex_lock():
+        with provider_lock("codex"):
             auth = load_codex_auth()
             # The CLI may have refreshed in the meantime; use its token then.
             if auth["tokens"]["access_token"] == tokens["access_token"]:
