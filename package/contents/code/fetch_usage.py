@@ -481,36 +481,31 @@ def agy_swap_binary():
 
 
 def parse_agy_swap_limits(text):
-    """Parse `agy-swap limits` output and average remaining quota across paid (Pro/Ultra) accounts."""
+    """Parse `agy-swap limits` output and return per-account windows for paid (Pro/Ultra) accounts."""
     paid_count = 0
+    current_account = None
     current_group = None
     current_paid = False
-    current_weight = 1.0
-    # (key, model) -> list of (remaining, weight, resets_at_dt_or_none)
-    buckets = {}
+    windows = []
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line:
             continue
-        if re.match(r"^[○●]\s+\[\d+\]", line):
+        m_acc = re.match(r"^[○●]\s+\[\d+\]\s+(?:\[[^\]]+\]\s+)?(.+?)\s+<[^>]+>", line)
+        if m_acc:
+            current_account = m_acc.group(1).strip()
             current_group = None
             current_paid = False
-            current_weight = 1.0
             continue
         if line.startswith("↳ Status:"):
             current_group = None
-            if "Ultra" in line:
+            if "Ultra" in line or "Pro" in line:
                 current_paid = True
-                current_weight = 5.0 if "5x" in line else (20.0 if "20x" in line else 5.0)
-                paid_count += 1
-            elif "Pro" in line:
-                current_paid = True
-                current_weight = 1.0
                 paid_count += 1
             else:
                 current_paid = False
             continue
-        if not current_paid:
+        if not current_paid or not current_account:
             continue
         if line.startswith("↳ "):
             current_group = line[2:].strip()
@@ -534,30 +529,14 @@ def parse_agy_swap_limits(text):
                 reset_dt = datetime.strptime(rm.group(1), "%a %d %b %Y %H:%M %z")
             except ValueError:
                 pass
-        if current_group == AG_ARGON_GROUP:
-            wkey, model = "weekly_scoped", AG_ARGON_GROUP
-        else:
-            wkey, model = key, AG_GROUP_MODELS.get(current_group, current_group)
-        buckets.setdefault((wkey, model), []).append((remaining, current_weight, reset_dt))
+        resets_at = reset_dt.astimezone(timezone.utc).isoformat() if reset_dt else None
+        group_short = AG_GROUP_MODELS.get(current_group, current_group)
+        label = "%s (%s)" % (current_account, group_short)
+        wkey = "weekly_scoped" if current_group == AG_ARGON_GROUP else key
+        windows.append(window(wkey, 100.0 - remaining, resets_at, label))
 
-    if paid_count == 0 or not buckets:
+    if paid_count == 0 or not windows:
         return None
-    total_paid_w = sum(w for _, w, _ in buckets.get(("weekly", "Gemini"), [])) or float(paid_count)
-    windows = []
-    for (wkey, model), items in buckets.items():
-        if model == "Claude ve GPT":
-            # Pro accounts at 100% may omit the Claude/GPT section; treat missing as 100% remaining.
-            missing_w = max(0.0, total_paid_w - sum(w for _, w, _ in items))
-            avg_remaining = (sum(v * w for v, w, _ in items) + 100.0 * missing_w) / total_paid_w
-        else:
-            total_w = sum(w for _, w, _ in items)
-            avg_remaining = sum(v * w for v, w, _ in items) / total_w if total_w else 0.0
-        # Earliest reset among accounts that actually used some quota (< 100%), or any if all at 100%.
-        used_resets = [dt for v, _, dt in items if dt is not None and v < 100.0]
-        all_resets = [dt for _, _, dt in items if dt is not None]
-        earliest = min(used_resets) if used_resets else (min(all_resets) if all_resets else None)
-        resets_at = earliest.astimezone(timezone.utc).isoformat() if earliest else None
-        windows.append(window(wkey, 100.0 - avg_remaining, resets_at, model))
     return {"plan": "%d Pro" % paid_count, "windows": windows}
 
 
