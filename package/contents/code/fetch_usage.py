@@ -534,10 +534,16 @@ def parse_agy_swap_limits(text):
 
     if paid_count == 0 or not buckets:
         return None
+    total_paid_w = sum(w for _, w in buckets.get(("weekly", "Gemini"), [])) or float(paid_count)
     windows = []
     for (wkey, model), pairs in buckets.items():
-        total_w = sum(w for _, w in pairs)
-        avg_remaining = sum(v * w for v, w in pairs) / total_w if total_w else 0.0
+        if model == "Claude ve GPT":
+            # Pro accounts at 100% may omit the Claude/GPT section; treat missing as 100% remaining.
+            missing_w = max(0.0, total_paid_w - sum(w for _, w in pairs))
+            avg_remaining = (sum(v * w for v, w in pairs) + 100.0 * missing_w) / total_paid_w
+        else:
+            total_w = sum(w for _, w in pairs)
+            avg_remaining = sum(v * w for v, w in pairs) / total_w if total_w else 0.0
         windows.append(window(wkey, 100.0 - avg_remaining, None, model))
     return {"plan": "%d Pro" % paid_count, "windows": windows}
 
