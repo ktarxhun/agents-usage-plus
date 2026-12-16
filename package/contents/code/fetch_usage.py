@@ -480,9 +480,10 @@ def agy_swap_binary():
 
 
 def parse_agy_swap_limits(text):
-    """Parse `agy-swap limits` output and compute a tier-weighted average across accounts."""
-    account_count = 0
+    """Parse `agy-swap limits` output and average remaining quota across paid (Pro/Ultra) accounts."""
+    paid_count = 0
     current_group = None
+    current_paid = False
     current_weight = 1.0
     # (key, model) -> list of (remaining, weight)
     buckets = {}
@@ -491,18 +492,24 @@ def parse_agy_swap_limits(text):
         if not line:
             continue
         if re.match(r"^[○●]\s+\[\d+\]", line):
-            account_count += 1
             current_group = None
+            current_paid = False
             current_weight = 1.0
             continue
         if line.startswith("↳ Status:"):
             current_group = None
             if "Ultra" in line:
-                current_weight = 25.0
+                current_paid = True
+                current_weight = 5.0 if "5x" in line else (20.0 if "20x" in line else 5.0)
+                paid_count += 1
             elif "Pro" in line:
-                current_weight = 5.0
-            else:
+                current_paid = True
                 current_weight = 1.0
+                paid_count += 1
+            else:
+                current_paid = False
+            continue
+        if not current_paid:
             continue
         if line.startswith("↳ "):
             current_group = line[2:].strip()
@@ -525,14 +532,14 @@ def parse_agy_swap_limits(text):
             wkey, model = key, AG_GROUP_MODELS.get(current_group, current_group)
         buckets.setdefault((wkey, model), []).append((remaining, current_weight))
 
-    if account_count == 0 or not buckets:
+    if paid_count == 0 or not buckets:
         return None
     windows = []
     for (wkey, model), pairs in buckets.items():
         total_w = sum(w for _, w in pairs)
         avg_remaining = sum(v * w for v, w in pairs) / total_w if total_w else 0.0
         windows.append(window(wkey, 100.0 - avg_remaining, None, model))
-    return {"plan": "%d hesap" % account_count, "windows": windows}
+    return {"plan": "%d Pro" % paid_count, "windows": windows}
 
 
 def fetch_antigravity():
