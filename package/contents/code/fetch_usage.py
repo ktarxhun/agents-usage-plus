@@ -14,6 +14,7 @@ previous numbers with stale=true.
 """
 
 import base64
+import datetime
 import fcntl
 import json
 import os
@@ -485,7 +486,7 @@ def parse_agy_swap_limits(text):
     current_group = None
     current_paid = False
     current_weight = 1.0
-    # (key, model) -> list of (remaining, weight)
+    # (key, model) -> list of (remaining, weight, resets_at_dt_or_none)
     buckets = {}
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -526,25 +527,37 @@ def parse_agy_swap_limits(text):
         if not m:
             continue
         remaining = float(m.group(1))
+        reset_dt = None
+        rm = re.search(r"\(([^)]+)\)\s*$", line)
+        if rm:
+            try:
+                reset_dt = datetime.datetime.strptime(rm.group(1), "%a %d %b %Y %H:%M %z")
+            except ValueError:
+                pass
         if current_group == AG_ARGON_GROUP:
             wkey, model = "weekly_scoped", AG_ARGON_GROUP
         else:
             wkey, model = key, AG_GROUP_MODELS.get(current_group, current_group)
-        buckets.setdefault((wkey, model), []).append((remaining, current_weight))
+        buckets.setdefault((wkey, model), []).append((remaining, current_weight, reset_dt))
 
     if paid_count == 0 or not buckets:
         return None
-    total_paid_w = sum(w for _, w in buckets.get(("weekly", "Gemini"), [])) or float(paid_count)
+    total_paid_w = sum(w for _, w, _ in buckets.get(("weekly", "Gemini"), [])) or float(paid_count)
     windows = []
-    for (wkey, model), pairs in buckets.items():
+    for (wkey, model), items in buckets.items():
         if model == "Claude ve GPT":
             # Pro accounts at 100% may omit the Claude/GPT section; treat missing as 100% remaining.
-            missing_w = max(0.0, total_paid_w - sum(w for _, w in pairs))
-            avg_remaining = (sum(v * w for v, w in pairs) + 100.0 * missing_w) / total_paid_w
+            missing_w = max(0.0, total_paid_w - sum(w for _, w, _ in items))
+            avg_remaining = (sum(v * w for v, w, _ in items) + 100.0 * missing_w) / total_paid_w
         else:
-            total_w = sum(w for _, w in pairs)
-            avg_remaining = sum(v * w for v, w in pairs) / total_w if total_w else 0.0
-        windows.append(window(wkey, 100.0 - avg_remaining, None, model))
+            total_w = sum(w for _, w, _ in items)
+            avg_remaining = sum(v * w for v, w, _ in items) / total_w if total_w else 0.0
+        # Earliest reset among accounts that actually used some quota (< 100%), or any if all at 100%.
+        used_resets = [dt for v, _, dt in items if dt is not None and v < 100.0]
+        all_resets = [dt for _, _, dt in items if dt is not None]
+        earliest = min(used_resets) if used_resets else (min(all_resets) if all_resets else None)
+        resets_at = earliest.astimezone(datetime.timezone.utc).isoformat() if earliest else None
+        windows.append(window(wkey, 100.0 - avg_remaining, resets_at, model))
     return {"plan": "%d Pro" % paid_count, "windows": windows}
 
 
