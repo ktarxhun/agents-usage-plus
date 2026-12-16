@@ -17,6 +17,7 @@ import base64
 import fcntl
 import json
 import os
+import re
 import shutil
 import ssl
 import subprocess
@@ -470,7 +471,72 @@ def ag_get_user_status(port, token):
         return json.load(resp)
 
 
+def agy_swap_binary():
+    found = shutil.which("agy-swap")
+    if found:
+        return found
+    candidate = os.path.expanduser("~/.local/bin/agy-swap")
+    return candidate if os.path.isfile(candidate) and os.access(candidate, os.X_OK) else None
+
+
+def parse_agy_swap_limits(text):
+    """Parse `agy-swap limits` output and average remaining quota across all accounts."""
+    account_count = 0
+    current_group = None
+    # (key, model) -> list of remaining percentages
+    buckets = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if re.match(r"^[○●]\s+\[\d+\]", line):
+            account_count += 1
+            current_group = None
+            continue
+        if line.startswith("↳ Status:"):
+            current_group = None
+            continue
+        if line.startswith("↳ "):
+            current_group = line[2:].strip()
+            continue
+        if not current_group:
+            continue
+        if line.startswith("Weekly:"):
+            key = "weekly"
+        elif line.startswith("5-Hour:"):
+            key = "session"
+        else:
+            continue
+        m = re.search(r"(\d+(?:\.\d+)?)%\s+remaining", line)
+        if not m:
+            continue
+        remaining = float(m.group(1))
+        if current_group == AG_ARGON_GROUP:
+            wkey, model = "weekly_scoped", AG_ARGON_GROUP
+        else:
+            wkey, model = key, AG_GROUP_MODELS.get(current_group, current_group)
+        buckets.setdefault((wkey, model), []).append(remaining)
+
+    if account_count == 0 or not buckets:
+        return None
+    windows = []
+    for (wkey, model), vals in buckets.items():
+        avg_remaining = sum(vals) / len(vals)
+        windows.append(window(wkey, 100.0 - avg_remaining, None, model))
+    return {"plan": "%d hesap" % account_count, "windows": windows}
+
+
 def fetch_antigravity():
+    swap_bin = agy_swap_binary()
+    if swap_bin:
+        try:
+            out = subprocess.run([swap_bin, "limits"], capture_output=True, text=True, timeout=15)
+            if out.returncode == 0 and out.stdout.strip():
+                parsed = parse_agy_swap_limits(out.stdout)
+                if parsed:
+                    return parsed
+        except (subprocess.TimeoutExpired, OSError):
+            pass
     return {"plan": ag_plan(), "windows": parse_agy_usage(run_agy_usage())}
 
 
