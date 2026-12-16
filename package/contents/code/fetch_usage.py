@@ -531,7 +531,7 @@ def parse_agy_swap_limits(text):
         rm = re.search(r"\(([^)]+)\)\s*$", line)
         if rm:
             try:
-                reset_dt = datetime.datetime.strptime(rm.group(1), "%a %d %b %Y %H:%M %z")
+                reset_dt = datetime.strptime(rm.group(1), "%a %d %b %Y %H:%M %z")
             except ValueError:
                 pass
         if current_group == AG_ARGON_GROUP:
@@ -556,7 +556,7 @@ def parse_agy_swap_limits(text):
         used_resets = [dt for v, _, dt in items if dt is not None and v < 100.0]
         all_resets = [dt for _, _, dt in items if dt is not None]
         earliest = min(used_resets) if used_resets else (min(all_resets) if all_resets else None)
-        resets_at = earliest.astimezone(datetime.timezone.utc).isoformat() if earliest else None
+        resets_at = earliest.astimezone(timezone.utc).isoformat() if earliest else None
         windows.append(window(wkey, 100.0 - avg_remaining, resets_at, model))
     return {"plan": "%d Pro" % paid_count, "windows": windows}
 
